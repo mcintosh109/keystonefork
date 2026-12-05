@@ -854,9 +854,26 @@ def create_onnx_session(
     fallback_reason = None
 
     def create_cpu() -> Any:
-        return ort.InferenceSession(
-            path_str, _make_session_options(ort, n_threads), providers=[CPU_EP]
-        )
+        try:
+            return ort.InferenceSession(
+                path_str, _make_session_options(ort, n_threads), providers=[CPU_EP]
+            )
+        except Exception as exc:
+            # ONNX Runtime 1.26, the CUDA 12 build that pre-Turing NVIDIA GPUs need, rejects
+            # some int8 exports (such as the Whisper merged decoders) in one QDQ fusion that
+            # later releases fixed. Skipping that fusion gives the same outputs.
+            if "TransposeDQWeightsForMatMulNBits" not in str(exc):
+                raise
+            LOG.warning(
+                "ONNX Runtime %s rejected a QDQ fusion for %s; loading it without that fusion.",
+                ort.__version__, tag,
+            )
+            return ort.InferenceSession(
+                path_str,
+                _make_session_options(ort, n_threads),
+                providers=[CPU_EP],
+                disabled_optimizers=["QDQSelectorActionTransformer"],
+            )
 
     def try_accelerated(
         ep: str, options: Callable[[], dict[str, str]], *, usable: bool = True
