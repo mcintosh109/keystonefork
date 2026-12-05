@@ -10,9 +10,9 @@
 # passes an Intel or NVIDIA GPU through to it, and runs install.sh inside it.
 # To update Keystone later, run install.sh again inside the container.
 #
-# For an NVIDIA GPU, install NVIDIA driver 580 or newer on the Proxmox host first and
-# check that nvidia-smi works there. The container uses the host's kernel driver, and
-# install.sh adds the same version's user-space part inside it.
+# For an NVIDIA GPU (Pascal / GTX 10 or newer), install NVIDIA driver 580 or newer on the
+# Proxmox host first and check that nvidia-smi works there. The container uses the host's
+# kernel driver, and install.sh adds the same version's user-space part inside it.
 #
 # Optional environment variables (for non-interactive installs):
 #   KEYSTONE_CTID             Container ID (default: the next free ID)
@@ -38,6 +38,7 @@
 #                             nvidia) | auto (detect an NVIDIA driver, then an Intel GPU)
 #                             Unset: offer a detected GPU interactively, otherwise use CPU.
 #   KEYSTONE_REF              Git tag or branch of Keystone passed to install.sh
+#   KEYSTONE_REPO_URL         Git repository passed to install.sh, such as a fork
 #   KEYSTONE_INSTALL_URL      Override URL for scripts/install.sh (default: main)
 #   KEYSTONE_INSTALL_SCRIPT   Local path to scripts/install.sh instead of downloading
 set -euo pipefail
@@ -232,6 +233,9 @@ setup_env=$(umask 077 && mktemp)
   fi
   if [ -n "${KEYSTONE_REF:-}" ]; then
     printf 'export KEYSTONE_REF=%q\n' "$KEYSTONE_REF"
+  fi
+  if [ -n "${KEYSTONE_REPO_URL:-}" ]; then
+    printf 'export KEYSTONE_REPO_URL=%q\n' "$KEYSTONE_REPO_URL"
   fi
 } >"$setup_env"
 pct push "$ctid" "$setup_env" /root/.keystone-setup.env --perms 0600

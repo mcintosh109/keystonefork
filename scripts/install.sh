@@ -25,10 +25,11 @@
 #                             nvidia) | auto (detect an NVIDIA driver, then an Intel GPU)
 #                             Unset: preserve OpenVINO or CUDA on upgrades, offer a detected GPU on
 #                             interactive installs, or use CPU packages for new non-interactive installs.
-#                             NVIDIA needs driver 580+ (CUDA 13) loaded on this machine, or on the
-#                             Proxmox host for a container, where this script adds the matching
-#                             user-space driver.
+#                             NVIDIA needs driver 580+ loaded on this machine, or on the Proxmox
+#                             host for a container, where this script adds the matching user-space
+#                             driver. GPUs older than Turing (e.g. Pascal) get CUDA 12.8, others CUDA 13.
 #   KEYSTONE_REF              Git tag or branch to install (default: the newest release)
+#   KEYSTONE_REPO_URL         Git repository to install from, such as a fork (default: seeARMS/keystone)
 #   KEYSTONE_SRC              Install from this local checkout instead of GitHub
 set -euo pipefail
 
@@ -104,10 +105,11 @@ keystone_nvidia_driver_version() {
   printf '%s\n' "$version"
 }
 
-# The CUDA 13 libraries in docker/cuda-requirements.txt need NVIDIA driver 580 or newer.
+# Keystone's CUDA 13 packages need NVIDIA driver 580 or newer; it's also the last driver
+# branch for GPUs older than Turing, which use the CUDA 12.8 packages.
 keystone_nvidia_driver_supported() {
   [ "${1%%.*}" -ge 580 ] && return 0
-  printf 'NVIDIA driver %s is older than 580, which CUDA 13 needs. Update the driver for NVIDIA GPU acceleration.\n' "$1" >&2
+  printf 'NVIDIA driver %s is older than 580, which Keystone needs for CUDA. Update the driver for NVIDIA GPU acceleration.\n' "$1" >&2
   return 1
 }
 
@@ -462,6 +464,21 @@ PY
   printf '%s\n' "$contents" | write_if_changed "$CONFIG" 0640 root:keystone
 }
 
+# CUDA 13 dropped GPUs older than Turing (compute capability 7.5), such as Pascal and
+# Volta, so those get the CUDA 12.8 packages. Prints the package list for the oldest GPU
+# nvidia-smi reports, or the CUDA 13 list when nvidia-smi doesn't work yet.
+keystone_cuda_requirements() {
+  local oldest
+  oldest=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | sort -V | head -n1) || true
+  case "$oldest" in
+    [0-6].* | 7.[0-4])
+      printf 'NVIDIA GPU compute capability %s is older than Turing (7.5). Using CUDA 12.8 packages.\n' "$oldest" >&2
+      printf '%s\n' "$SRC_DIR/docker/cuda12-requirements.txt"
+      ;;
+    *) printf '%s\n' "$SRC_DIR/docker/cuda-requirements.txt" ;;
+  esac
+}
+
 install_keystone_packages() {
   local pip="$VENV/bin/pip" requirements requirement wheel_dir="" runtime=""
   local gpu_args=()
@@ -478,9 +495,10 @@ PY
     while IFS= read -r requirement; do gpu_args+=("$requirement"); done <<<"$requirements"
   elif [ "$accel_mode" = nvidia ]; then
     runtime=CUDA
-    [ -f "$SRC_DIR/docker/cuda-requirements.txt" ] ||
-      die "This Keystone version has no CUDA package list. Re-run with KEYSTONE_REF=main, or KEYSTONE_ACCEL=cpu."
-    gpu_args=(-r "$SRC_DIR/docker/cuda-requirements.txt")
+    requirements=$(keystone_cuda_requirements)
+    [ -f "$requirements" ] ||
+      die "This Keystone version has no ${requirements#"$SRC_DIR/"}. Re-run with KEYSTONE_REF=main, or KEYSTONE_ACCEL=cpu."
+    gpu_args=(-r "$requirements")
   fi
   # Each onnxruntime wheel's uninstall can remove files owned by another, so remove
   # the GPU runtime being switched away from before installing the CPU one.
@@ -644,7 +662,7 @@ if [ "${KEYSTONE_INSTALL_LIB_ONLY:-0}" = 1 ]; then
   return 0
 fi
 
-REPO_URL=https://github.com/seeARMS/keystone.git
+REPO_URL=${KEYSTONE_REPO_URL:-https://github.com/seeARMS/keystone.git}
 APP_DIR=/opt/keystone
 SRC_DIR=$APP_DIR/src
 VENV=$APP_DIR/venv
@@ -700,7 +718,7 @@ else
     sed 's|.*refs/tags/||' | sort -V | tail -n1 || true)}
   ref=${ref:-main}
   if [ -d "$SRC_DIR/.git" ]; then
-    git -C "$SRC_DIR" fetch --quiet --depth 1 origin "$ref"
+    git -C "$SRC_DIR" fetch --quiet --depth 1 "$REPO_URL" "$ref"
     git -C "$SRC_DIR" checkout --quiet --force FETCH_HEAD
   else
     rm -rf "$SRC_DIR"

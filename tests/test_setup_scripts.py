@@ -517,15 +517,28 @@ printf '%s\n' "$accel_mode"
         assert "older than 580" in result.stderr
 
 
-@pytest.mark.parametrize(("mode", "has_cuda"), [("nvidia", False), ("nvidia", True), ("cpu", True)])
-def test_native_install_installs_and_removes_cuda_runtime(tmp_path, mode, has_cuda):
+@pytest.mark.parametrize(
+    ("mode", "has_cuda", "compute_caps", "requirements_file"),
+    [
+        ("nvidia", False, "", "cuda-requirements.txt"),
+        ("nvidia", True, "8.6", "cuda-requirements.txt"),
+        ("nvidia", False, "7.5", "cuda-requirements.txt"),
+        ("nvidia", False, "6.1", "cuda12-requirements.txt"),
+        ("nvidia", False, "8.6 7.0", "cuda12-requirements.txt"),
+        ("cpu", True, "", None),
+    ],
+)
+def test_native_install_installs_and_removes_cuda_runtime(tmp_path, mode, has_cuda, compute_caps, requirements_file):
     venv = _make_fake_venv(tmp_path)
     pip = venv / "bin/pip"
     pip.write_text('#!/bin/sh\n[ "$1" = show ] && exit 1\nprintf "pip %s\\n" "$*" >>"$TRACE"\n', encoding="utf-8")
     pip.chmod(0o755)
     trace = tmp_path / "trace"
     subprocess.run(
-        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + "\ninstall_keystone_packages\n"],
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r"""
+nvidia-smi() { [ -n "$CAPS" ] && printf '%s\n' $CAPS; }
+install_keystone_packages
+"""],
         env={
             **os.environ,
             "TRACE": str(trace),
@@ -534,6 +547,7 @@ def test_native_install_installs_and_removes_cuda_runtime(tmp_path, mode, has_cu
             "accel_mode": mode,
             "has_openvino": "false",
             "has_cuda": str(has_cuda).lower(),
+            "CAPS": compute_caps,
         },
         capture_output=True,
         text=True,
@@ -544,7 +558,7 @@ def test_native_install_installs_and_removes_cuda_runtime(tmp_path, mode, has_cu
     if mode == "cpu":
         assert actions == ["pip uninstall -y onnxruntime onnxruntime-gpu", base_install]
         return
-    requirements = f"-r {REPO}/docker/cuda-requirements.txt"
+    requirements = f"-r {REPO}/docker/{requirements_file}"
     assert actions[0] == base_install
     assert actions[1].startswith("pip download --quiet --disable-pip-version-check --dest ")
     assert actions[1].endswith(f" {requirements}")
@@ -1304,11 +1318,13 @@ def _fake_nvidia_host(tmp_path, version="580.95.05"):
 def test_proxmox_passes_nvidia_gpu_through_before_first_start(tmp_path, mode):
     dev, module = _fake_nvidia_host(tmp_path)
     result, calls, environment = _run_proxmox_lxc(
-        tmp_path, mode, [("/sys/module/nvidia", str(module)), ("/dev/nvidia", f"{dev}/nvidia")]
+        tmp_path, mode, [("/sys/module/nvidia", str(module)), ("/dev/nvidia", f"{dev}/nvidia")],
+        KEYSTONE_REPO_URL="https://example.com/fork.git",
     )
     assert result.returncode == 0, result.stderr
     assert "export KEYSTONE_ACCEL=nvidia\n" in environment
     assert "export KEYSTONE_NVIDIA_DRIVER_VERSION=580.95.05\n" in environment
+    assert "export KEYSTONE_REPO_URL=https://example.com/fork.git\n" in environment
     assert any("--rootfs local-lvm:24 " in call for call in calls)
     passthrough = [
         f"set 100 --dev0 {dev}/nvidia0,mode=0666",

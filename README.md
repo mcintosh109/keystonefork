@@ -534,13 +534,13 @@ The override builds a local image, exposes the GPU and sets `KEYSTONE_ACCEL_PROV
 
 #### NVIDIA GPUs in a Proxmox container
 
-A container uses the Proxmox host's kernel, so the NVIDIA driver goes on the host and the container gets only the matching user-space part. CUDA 13 runs on Turing (GeForce 16 / RTX 20) and newer GPUs and needs NVIDIA driver 580 or newer.
+A container uses the Proxmox host's kernel, so the NVIDIA driver goes on the host and the container gets only the matching user-space part. Keystone needs NVIDIA driver 580 or newer. Turing (GeForce 16 / RTX 20) and newer GPUs get the CUDA 13 packages from [docker/cuda-requirements.txt](docker/cuda-requirements.txt). CUDA 13 dropped older GPUs, so Pascal (GeForce GTX 10, Quadro P) and Volta GPUs get CUDA 12.8 packages from [docker/cuda12-requirements.txt](docker/cuda12-requirements.txt), which `install.sh` picks from the compute capability that `nvidia-smi` reports. Small GPUs such as a 2 GB Quadro P400 may not fit every model; Keystone runs a model that fails on the GPU on the CPU instead.
 
 1. On the Proxmox host, install NVIDIA driver 580 or newer and check that `nvidia-smi` lists your GPU.
 2. Make the host load `nvidia-uvm`, the CUDA memory module, at boot: `echo nvidia-uvm > /etc/modules-load.d/nvidia.conf`, then `modprobe nvidia-uvm`.
 3. Run the Proxmox one-liner above and answer **Y** to *Enable NVIDIA GPU acceleration*, or set `KEYSTONE_ACCEL=nvidia` first for an unattended install.
 
-The Proxmox script passes `/dev/nvidia0`, `/dev/nvidiactl`, `/dev/nvidia-uvm` and the other NVIDIA device nodes into the container with `pct set --devN`, which needs Proxmox VE 8.2 or newer. Inside the container, `install.sh` downloads the NVIDIA installer for the host's driver version from `download.nvidia.com` and runs it with `--no-kernel-module`, installs ONNX Runtime with the CUDA libraries from [docker/cuda-requirements.txt](docker/cuda-requirements.txt), and sets `acceleration.provider: cuda`.
+The Proxmox script passes `/dev/nvidia0`, `/dev/nvidiactl`, `/dev/nvidia-uvm` and the other NVIDIA device nodes into the container with `pct set --devN`, which needs Proxmox VE 8.2 or newer. Inside the container, `install.sh` downloads the NVIDIA installer for the host's driver version from `download.nvidia.com` and runs it with `--no-kernel-module`, installs ONNX Runtime with the matching CUDA libraries, and sets `acceleration.provider: cuda`.
 
 To check the GPU from inside the container, run `nvidia-smi`. After you update the host's NVIDIA driver, `nvidia-smi` in the container reports *Driver/library version mismatch* until you run the `install.sh` one-liner again inside it, which installs the matching user-space driver. To add an NVIDIA GPU to an existing container, add the device nodes on the host with `pct set`, then run `KEYSTONE_ACCEL=nvidia` with the `install.sh` one-liner inside the container, and set `acceleration.provider: cuda` in `/etc/keystone/config.yaml`.
 
