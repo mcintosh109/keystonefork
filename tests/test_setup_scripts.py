@@ -54,6 +54,7 @@ def setup_env(monkeypatch):
         "KEYSTONE_WEB_BIND_HOST",
         "KEYSTONE_ACCEL",
         "KEYSTONE_ACCEL_FFMPEG_DEVICE",
+        "KEYSTONE_NVIDIA_DRIVER_VERSION",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -439,6 +440,205 @@ keystone_intel_render_node "$1" "$2"
 
 
 @pytest.mark.parametrize(
+    ("architecture", "contents", "env", "expected"),
+    [
+        ("x86_64", "580.95.05\n", {}, "580.95.05"),
+        ("aarch64", "580.95.05\n", {}, "580.95.05"),
+        ("armv7l", "580.95.05\n", {}, ""),
+        ("x86_64", "not-a-version\n", {}, ""),
+        ("x86_64", None, {}, ""),
+        ("x86_64", None, {"KEYSTONE_NVIDIA_DRIVER_VERSION": "590.44.01"}, "590.44.01"),
+    ],
+)
+def test_detect_nvidia_driver_version(tmp_path, architecture, contents, env, expected):
+    module = tmp_path / "nvidia"
+    if contents is not None:
+        module.mkdir()
+        (module / "version").write_text(contents, encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r"""
+uname() { printf 'Linux %s\n' "$ARCH"; }
+keystone_nvidia_driver_version "$1"
+""", "bash", str(module)],
+        env={**os.environ, "ARCH": architecture, **env},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == (0 if expected else 1)
+    assert result.stdout.strip() == expected
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize(
+    ("requested", "has_cuda", "has_openvino", "driver", "answer", "expected"),
+    [
+        ("auto", False, False, "580.95.05", None, "nvidia"),
+        ("auto", False, False, "550.163.01", None, "cpu"),
+        ("cuda", False, False, "", None, "nvidia"),
+        ("nvidia", False, False, "", None, "nvidia"),
+        ("", True, False, "", None, "nvidia"),
+        ("auto", True, False, "", None, "nvidia"),
+        ("", False, True, "580.95.05", None, "intel"),
+        ("intel", False, False, "580.95.05", None, "intel"),
+        ("cpu", True, False, "580.95.05", None, "cpu"),
+        ("", False, False, "580.95.05", "", "nvidia"),
+        ("", False, False, "580.95.05", "n", "cpu"),
+    ],
+)
+def test_resolve_accel_prefers_nvidia_driver(requested, has_cuda, has_openvino, driver, answer, expected):
+    interactive = 0 if answer is None else 1
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r"""
+uname() { echo 'Linux x86_64'; }
+keystone_intel_render_node() { return 1; }
+keystone_nvidia_driver_version() { [ -n "$DRIVER" ] && printf '%s\n' "$DRIVER"; }
+ask() { printf '%s\n' "$1" >&2; printf '%s' "$ANSWER"; }
+keystone_resolve_accel "$INTERACTIVE" "$HAS_OPENVINO" "$HAS_CUDA"
+printf '%s\n' "$accel_mode"
+"""],
+        env={
+            **os.environ,
+            **({"KEYSTONE_ACCEL": requested} if requested else {}),
+            "DRIVER": driver,
+            "ANSWER": answer or "",
+            "INTERACTIVE": str(interactive),
+            "HAS_OPENVINO": str(has_openvino).lower(),
+            "HAS_CUDA": str(has_cuda).lower(),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == expected
+    if answer is not None:
+        assert f"Enable NVIDIA GPU acceleration (CUDA, driver {driver}) [Y/n]" in result.stderr
+    if driver.startswith("550"):
+        assert "older than 580" in result.stderr
+
+
+@pytest.mark.parametrize(("mode", "has_cuda"), [("nvidia", False), ("nvidia", True), ("cpu", True)])
+def test_native_install_installs_and_removes_cuda_runtime(tmp_path, mode, has_cuda):
+    venv = _make_fake_venv(tmp_path)
+    pip = venv / "bin/pip"
+    pip.write_text('#!/bin/sh\n[ "$1" = show ] && exit 1\nprintf "pip %s\\n" "$*" >>"$TRACE"\n', encoding="utf-8")
+    pip.chmod(0o755)
+    trace = tmp_path / "trace"
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + "\ninstall_keystone_packages\n"],
+        env={
+            **os.environ,
+            "TRACE": str(trace),
+            "VENV": str(venv),
+            "SRC_DIR": str(REPO),
+            "accel_mode": mode,
+            "has_openvino": "false",
+            "has_cuda": str(has_cuda).lower(),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    actions = trace.read_text(encoding="utf-8").splitlines()
+    base_install = f"pip install --quiet --disable-pip-version-check --upgrade {REPO}[mqtt]"
+    if mode == "cpu":
+        assert actions == ["pip uninstall -y onnxruntime onnxruntime-gpu", base_install]
+        return
+    requirements = f"-r {REPO}/docker/cuda-requirements.txt"
+    assert actions[0] == base_install
+    assert actions[1].startswith("pip download --quiet --disable-pip-version-check --dest ")
+    assert actions[1].endswith(f" {requirements}")
+    wheel_dir = actions[1].split("--dest ", 1)[1].split(" ", 1)[0]
+    assert actions[2:] == [
+        "pip uninstall -y onnxruntime",
+        f"pip install --quiet --disable-pip-version-check --no-index --find-links {wheel_dir} --force-reinstall {requirements}",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("smi_works", "container", "driver", "expected"),
+    [
+        (True, True, "580.95.05", "nothing"),
+        (False, True, "580.95.05", "installed"),
+        (False, True, "", "No NVIDIA driver is loaded"),
+        (False, False, "580.95.05", "nvidia-smi does not work"),
+        (False, True, "550.163.01", "older than 580"),
+    ],
+)
+def test_install_nvidia_user_space_driver_in_container(tmp_path, smi_works, container, driver, expected):
+    trace = tmp_path / "trace"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r"""
+uname() { if [ "${1:-}" = -m ]; then echo x86_64; else echo 'Linux x86_64'; fi; }
+keystone_nvidia_driver_version() { [ -n "$DRIVER" ] && printf '%s\n' "$DRIVER"; }
+nvidia-smi() { printf 'nvidia-smi %s\n' "$*" >>"$TRACE"; [ "$SMI_WORKS" = true ] || [ -n "${*:-}" ]; }
+systemd-detect-virt() { [ "$CONTAINER" = true ]; }
+curl() { printf 'curl %s\n' "${*: -1}" >>"$TRACE"; : >"$3"; }
+sh() { printf 'sh %s\n' "${*:2}" >>"$TRACE"; }
+install_nvidia_driver
+"""],
+        env={
+            **os.environ,
+            "TRACE": str(trace),
+            "DRIVER": driver,
+            "SMI_WORKS": str(smi_works).lower(),
+            "CONTAINER": str(container).lower(),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    actions = trace.read_text(encoding="utf-8").splitlines()
+    if expected == "nothing":
+        assert actions == ["nvidia-smi "]
+    elif expected == "installed":
+        assert actions == [
+            "nvidia-smi ",
+            "curl https://download.nvidia.com/XFree86/Linux-x86_64/580.95.05/NVIDIA-Linux-x86_64-580.95.05.run",
+            "sh --silent --no-kernel-module --no-x-check --no-nouveau-check",
+            "nvidia-smi -L",
+        ]
+    else:
+        assert expected in result.stderr
+        assert not any(action.startswith("curl") for action in actions)
+
+
+def test_nvidia_config_selects_cuda_and_unit_finds_pip_cuda_libraries(tmp_path):
+    venv = _make_fake_venv(tmp_path)
+    site = venv / "lib/python3.13/site-packages/nvidia"
+    for lib in ("cu13/lib", "cudnn/lib"):
+        (site / lib).mkdir(parents=True)
+    config_path = tmp_path / "config.yaml"
+    unit = tmp_path / "keystone.service"
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r"""
+write_if_changed() { cat >"$1"; }
+keystone_collect_setup "$VENV/bin/python"
+write_config
+write_unit
+"""],
+        env={
+            **os.environ,
+            "VENV": str(venv),
+            "SRC_DIR": str(REPO),
+            "CONFIG": str(config_path),
+            "UNIT": str(unit),
+            "ADMIN_URL": "postgresql:///postgres",
+            "KEYSTONE_CONTROLLER_IP": CONTROLLER,
+            "KEYSTONE_VISION_PROVIDER": "disabled",
+            "KEYSTONE_ACCEL": "nvidia",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert load_config(config_path).acceleration.provider == "cuda"
+    text = unit.read_text(encoding="utf-8")
+    assert f"Environment=LD_LIBRARY_PATH={site}/cu13/lib:{site}/cudnn/lib\n" in text
+    assert "SupplementaryGroups=" not in text
+
+
+@pytest.mark.parametrize(
     ("mode", "preinstalled", "expected"), [
         ("", False, "cpu"),
         ("intel", False, "intel"),
@@ -458,7 +658,7 @@ def test_native_install_selects_onnx_runtime_and_device_groups(tmp_path, mode, p
     pip = venv / "bin/pip"
     pip.write_text(
         '#!/bin/sh\n'
-        'if [ "$1" = show ]; then test "$PREINSTALLED" = true; exit $?; fi\n'
+        'if [ "$1" = show ]; then [ "$2" = onnxruntime-openvino ] && [ "$PREINSTALLED" = true ]; exit $?; fi\n'
         'printf "pip %s\\n" "$*" >>"$TRACE"\n',
         encoding="utf-8",
     )
@@ -994,23 +1194,20 @@ def test_proxmox_lxc_export_tolerates_unset_web_bind_host():
     assert result.stdout == ""
 
 
-@pytest.mark.parametrize(
-    ("mode", "legacy", "forwarded"),
-    [("intel", False, "intel"), ("auto", False, "intel"),
-     ("openvino", True, "intel"), ("cpu", False, "cpu")],
-)
-def test_proxmox_forwards_accel_and_maps_guest_device_groups(tmp_path, mode, legacy, forwarded):
-    dri, drm = _fake_intel_gpu(tmp_path)
+def _run_proxmox_lxc(tmp_path, accel, replacements=(), **env):
+    """Run proxmox-lxc.sh with fake Proxmox tools; returns (result, pct calls, forwarded env)."""
+    # Keep the real host's GPUs out of the test unless the caller fakes them.
+    if not any(old == "/sys/module/nvidia" for old, _ in replacements):
+        replacements = [*replacements, ("/sys/module/nvidia", str(tmp_path / "no-nvidia-module"))]
     for name in ("install.sh", "proxmox-lxc.sh"):
-        original = (SCRIPTS / name).read_text(encoding="utf-8")
-        (tmp_path / name).write_text(
-            original.replace("/sys/class/drm", str(drm)).replace("/dev/dri", str(dri)),
-            encoding="utf-8",
-        )
+        text = (SCRIPTS / name).read_text(encoding="utf-8")
+        for old, new in replacements:
+            text = text.replace(old, new)
+        (tmp_path / name).write_text(text, encoding="utf-8")
     trace = tmp_path / "pct.log"
     forwarded_env = tmp_path / "container.env"
     result = subprocess.run(
-        ["bash", "-euo", "pipefail", "-c", r'''
+        ["bash", "-euo", "pipefail", "-c", r"""
 id() { echo 0; }
 uname() { echo 'Linux x86_64'; }
 dpkg() { echo amd64; }
@@ -1022,6 +1219,7 @@ pveam() {
     esac
 }
 python3() { "$PYTHON" "$@"; }
+nvidia-modprobe() { printf 'nvidia-modprobe %s\n' "$*" >>"$TRACE"; }
 pct() {
     printf '%s\n' "$*" >>"$TRACE"
     case "$*" in
@@ -1034,7 +1232,7 @@ pct() {
     esac
 }
 source "$1"
-''', "bash", str(tmp_path / "proxmox-lxc.sh")],
+""", "bash", str(tmp_path / "proxmox-lxc.sh")],
         env={
             **os.environ,
             "KEYSTONE_CTID": "100",
@@ -1042,21 +1240,38 @@ source "$1"
             "KEYSTONE_CONTROLLER_IP": CONTROLLER,
             "KEYSTONE_VISION_PROVIDER": "disabled",
             "KEYSTONE_INSTALL_SCRIPT": str(tmp_path / "install.sh"),
-            "KEYSTONE_ACCEL": mode,
+            "KEYSTONE_ACCEL": accel,
             "PYTHON": sys.executable,
             "TRACE": str(trace),
-            "LEGACY": str(legacy).lower(),
+            "LEGACY": "false",
             "FORWARDED_ENV": str(forwarded_env),
+            **env,
         },
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
-    environment = forwarded_env.read_text(encoding="utf-8")
-    calls = trace.read_text(encoding="utf-8").splitlines()
+    calls = trace.read_text(encoding="utf-8").splitlines() if trace.exists() else []
+    environment = forwarded_env.read_text(encoding="utf-8") if forwarded_env.exists() else ""
+    return result, calls, environment
+
+
+@pytest.mark.parametrize(
+    ("mode", "legacy", "forwarded"),
+    [("intel", False, "intel"), ("auto", False, "intel"),
+     ("openvino", True, "intel"), ("cpu", False, "cpu")],
+)
+def test_proxmox_forwards_accel_and_maps_guest_device_groups(tmp_path, mode, legacy, forwarded):
+    dri, drm = _fake_intel_gpu(tmp_path)
+    result, calls, environment = _run_proxmox_lxc(
+        tmp_path, mode, [("/sys/class/drm", str(drm)), ("/dev/dri", str(dri))], LEGACY=str(legacy).lower()
+    )
+    assert result.returncode == 0, result.stderr
     assert f"export KEYSTONE_ACCEL={forwarded}\n" in environment
     assert any("--unprivileged 1" in call for call in calls)
+    assert any("--rootfs local-lvm:16 " in call for call in calls)
     assert "exec 100 -- env KEYSTONE_SETUP_ENV=/root/.keystone-setup.env bash /root/keystone-install.sh" in calls
+    assert "KEYSTONE_NVIDIA_DRIVER_VERSION=" not in environment
     if forwarded == "intel":
         render = dri / "renderD129"
         assert f"export KEYSTONE_ACCEL_FFMPEG_DEVICE={render}\n" in environment
@@ -1071,6 +1286,52 @@ source "$1"
     else:
         assert all("--dev0" not in call for call in calls)
         assert "KEYSTONE_ACCEL_FFMPEG_DEVICE=" not in environment
+
+
+def _fake_nvidia_host(tmp_path, version="580.95.05"):
+    dev = tmp_path / "dev"
+    dev.mkdir(exist_ok=True)
+    for node in ("nvidia0", "nvidiactl", "nvidia-uvm", "nvidia-uvm-tools"):
+        (dev / node).touch()
+    (dev / "nvidia-caps").mkdir()
+    module = tmp_path / "sys/module/nvidia"
+    module.mkdir(parents=True)
+    (module / "version").write_text(version + "\n", encoding="utf-8")
+    return dev, module
+
+
+@pytest.mark.parametrize("mode", ["auto", "nvidia", "cuda"])
+def test_proxmox_passes_nvidia_gpu_through_before_first_start(tmp_path, mode):
+    dev, module = _fake_nvidia_host(tmp_path)
+    result, calls, environment = _run_proxmox_lxc(
+        tmp_path, mode, [("/sys/module/nvidia", str(module)), ("/dev/nvidia", f"{dev}/nvidia")]
+    )
+    assert result.returncode == 0, result.stderr
+    assert "export KEYSTONE_ACCEL=nvidia\n" in environment
+    assert "export KEYSTONE_NVIDIA_DRIVER_VERSION=580.95.05\n" in environment
+    assert any("--rootfs local-lvm:24 " in call for call in calls)
+    passthrough = [
+        f"set 100 --dev0 {dev}/nvidia0,mode=0666",
+        f"set 100 --dev1 {dev}/nvidiactl,mode=0666",
+        f"set 100 --dev2 {dev}/nvidia-uvm,mode=0666",
+        f"set 100 --dev3 {dev}/nvidia-uvm-tools,mode=0666",
+    ]
+    first = calls.index("nvidia-modprobe -u -c=0")
+    assert calls[first + 1:first + 5] == passthrough
+    assert calls[first + 5] == "start 100"
+    assert "shutdown 100 --timeout 30" not in calls
+
+
+@pytest.mark.parametrize(("version", "message"), [(None, "No NVIDIA driver is loaded"), ("550.163.01", "older than 580")])
+def test_proxmox_nvidia_needs_a_current_host_driver(tmp_path, version, message):
+    replacements = []
+    if version:
+        _, module = _fake_nvidia_host(tmp_path, version)
+        replacements = [("/sys/module/nvidia", str(module))]
+    result, calls, _ = _run_proxmox_lxc(tmp_path, "nvidia", replacements)
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert not any(call.startswith("create ") for call in calls)
 
 
 @pytest.mark.parametrize(
@@ -1215,34 +1476,44 @@ def test_install_post_start_summary_reflects_config(tmp_path, provider):
 
 
 @pytest.mark.parametrize(
-    ("extra_env", "expected_memory"),
+    ("extra_env", "expected"),
     [
-        ({}, "4096"),
-        ({"KEYSTONE_FACES_ENABLED": "true"}, "6144"),
-        ({"KEYSTONE_AIPORT_ENABLED": "true"}, "6144"),
-        ({"KEYSTONE_FACES_ENABLED": "true", "KEYSTONE_MEMORY": "8192"}, "8192"),
+        ({}, "4096 16"),
+        ({"KEYSTONE_FACES_ENABLED": "true"}, "6144 16"),
+        ({"KEYSTONE_AIPORT_ENABLED": "true"}, "6144 16"),
+        ({"KEYSTONE_FACES_ENABLED": "true", "KEYSTONE_MEMORY": "8192"}, "8192 16"),
+        ({"ACCEL_MODE": "nvidia", "NVIDIA_DRIVER": "580.95.05"}, "4096 24"),
+        ({"ACCEL_MODE": "nvidia", "NVIDIA_DRIVER": "550.163.01"}, "older than 580"),
+        ({"ACCEL_MODE": "nvidia", "NVIDIA_DRIVER": ""}, "No NVIDIA driver is loaded"),
     ],
 )
-def test_proxmox_lxc_memory_sizing(extra_env, expected_memory):
+def test_proxmox_lxc_memory_and_disk_sizing(extra_env, expected):
     script = (SCRIPTS / "proxmox-lxc.sh").read_text(encoding="utf-8")
     _, start, tail = script.partition("\ndefault_memory=4096\n")
     body, end, _ = tail.partition("\nsay \"Downloading")
     assert start and end
     snippet = (
-        'die() { echo "$*" >&2; exit 1; }\n'
-        'faces_enabled=${KEYSTONE_FACES_ENABLED:-false}\n'
+        _source_install_lib()
+        + 'faces_enabled=${KEYSTONE_FACES_ENABLED:-false}\n'
         'aiport_enabled=${KEYSTONE_AIPORT_ENABLED:-false}\n'
+        'accel_mode=${ACCEL_MODE:-cpu}\n'
+        'nvidia_driver=${NVIDIA_DRIVER:-}\n'
         f"{start}{body}\n"
-        'printf "%s\\n" "$memory"\n'
+        'printf "%s %s\\n" "$memory" "$disk"\n'
     )
     result = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", snippet],
         env={**os.environ, **extra_env},
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
-    assert result.stdout.strip() == expected_memory
+    if expected[0].isdigit():
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected
+    else:
+        assert result.returncode != 0
+        assert expected in result.stderr
 
 
 @pytest.mark.parametrize(

@@ -6,8 +6,13 @@
 #
 # It downloads scripts/install.sh, asks for your UniFi Protect controller's IP,
 # optional vision model, and which optional features to enable, creates the
-# container (2 cores, 4–6 GiB RAM, 16 GiB disk), and runs install.sh inside it.
+# container (2 cores, 4–6 GiB RAM, 16 GiB disk, or 24 GiB for NVIDIA's CUDA libraries),
+# passes an Intel or NVIDIA GPU through to it, and runs install.sh inside it.
 # To update Keystone later, run install.sh again inside the container.
+#
+# For an NVIDIA GPU, install NVIDIA driver 580 or newer on the Proxmox host first and
+# check that nvidia-smi works there. The container uses the host's kernel driver, and
+# install.sh adds the same version's user-space part inside it.
 #
 # Optional environment variables (for non-interactive installs):
 #   KEYSTONE_CTID             Container ID (default: the next free ID)
@@ -29,8 +34,9 @@
 #   KEYSTONE_FACES_ENABLED    true/false — Face recognition, InsightFace non-commercial (default: N)
 #   KEYSTONE_AIPORT_ENABLED   true/false — Virtual AI Port for ONVIF / legacy cameras (default: N)
 #   KEYSTONE_WEB_BIND_HOST    Dashboard listen IP (default: 127.0.0.1; set 0.0.0.0 for LAN access)
-#   KEYSTONE_ACCEL            cpu | intel | openvino (alias for intel) | auto (detect Intel GPU)
-#                             Unset: offer Intel if detected interactively, otherwise use CPU.
+#   KEYSTONE_ACCEL            cpu | intel | openvino (alias for intel) | nvidia | cuda (alias for
+#                             nvidia) | auto (detect an NVIDIA driver, then an Intel GPU)
+#                             Unset: offer a detected GPU interactively, otherwise use CPU.
 #   KEYSTONE_REF              Git tag or branch of Keystone passed to install.sh
 #   KEYSTONE_INSTALL_URL      Override URL for scripts/install.sh (default: main)
 #   KEYSTONE_INSTALL_SCRIPT   Local path to scripts/install.sh instead of downloading
@@ -84,6 +90,27 @@ configure_intel_passthrough() {
   pct start "$ctid"
 }
 
+# The container shares the host's NVIDIA kernel driver: pass its device nodes through.
+# Configure this before the first start; the nodes are world-writable, as on the host.
+configure_nvidia_passthrough() {
+  local node index=0
+  # /dev/nvidia-uvm, which CUDA needs, only appears once something loads nvidia-uvm.
+  if command -v nvidia-modprobe >/dev/null; then
+    nvidia-modprobe -u -c=0 || true
+  fi
+  for node in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
+    [ -e "$node" ] || continue
+    if ! pct set "$ctid" "--dev$index" "$node,mode=0666"; then
+      printf 'Could not pass %s through to CT %s with pct set --dev%s.\n' "$node" "$ctid" "$index" >&2
+      printf 'Upgrade to Proxmox VE 8.2 or newer for Device Passthrough, or add the NVIDIA devices to the CT by hand. Keystone uses the CPU until then.\n' >&2
+      return 0
+    fi
+    index=$((index + 1))
+  done
+  [ -e /dev/nvidia-uvm ] ||
+    printf 'The host has no /dev/nvidia-uvm, which CUDA needs. Run modprobe nvidia-uvm on the host, add nvidia-uvm to /etc/modules-load.d/nvidia.conf, and re-run this script.\n' >&2
+}
+
 command -v pct >/dev/null || die "Run this on a Proxmox VE host. Inside a container or VM, use install.sh instead."
 [ "$(id -u)" -eq 0 ] || die "Run this as root."
 
@@ -134,6 +161,13 @@ memory=${KEYSTONE_MEMORY:-$default_memory}
 case "$memory" in
   '' | *[!0-9]*) die "KEYSTONE_MEMORY must be a positive integer in MiB (got '$memory')." ;;
 esac
+disk=16
+if [ "$accel_mode" = nvidia ]; then
+  disk=24  # CUDA, cuDNN and the NVIDIA driver need about 5 GiB more.
+  [ -n "$nvidia_driver" ] ||
+    die "No NVIDIA driver is loaded on this Proxmox host. Install NVIDIA driver 580 or newer, check that nvidia-smi works, then run this script again."
+  keystone_nvidia_driver_supported "$nvidia_driver" || die "Update the host's NVIDIA driver, or re-run with KEYSTONE_ACCEL=cpu."
+fi
 
 say "Downloading the Debian 13 template"
 pveam update >/dev/null
@@ -142,14 +176,18 @@ template=$(pveam available --section system | awk '{print $2}' |
 [ -n "$template" ] || die "Proxmox's template list has no Debian 13 image."
 pveam list "$template_storage" | grep -q "$template" || pveam download "$template_storage" "$template" >/dev/null
 
-say "Creating container $ctid on $storage (${memory} MiB RAM)"
+say "Creating container $ctid on $storage (${memory} MiB RAM, ${disk} GiB disk)"
 net="name=eth0,bridge=${KEYSTONE_BRIDGE:-vmbr0},ip=${KEYSTONE_IP:-dhcp}"
 net+="${KEYSTONE_GATEWAY:+,gw=$KEYSTONE_GATEWAY}${KEYSTONE_VLAN:+,tag=$KEYSTONE_VLAN}"
 pct create "$ctid" "$template_storage:vztmpl/$template" \
   --hostname keystone --unprivileged 1 --features nesting=1 --onboot 1 \
-  --cores 2 --memory "$memory" --swap 512 --rootfs "$storage:16" --net0 "$net" \
+  --cores 2 --memory "$memory" --swap 512 --rootfs "$storage:$disk" --net0 "$net" \
   --tags keystone --description "Keystone, a virtual AI Key and AI Port for UniFi Protect: https://github.com/seeARMS/keystone" >/dev/null
 created_ct=1
+if [ "$accel_mode" = nvidia ]; then
+  say "Passing the NVIDIA GPU (driver $nvidia_driver) through to container $ctid"
+  configure_nvidia_passthrough
+fi
 pct start "$ctid"
 if [ "$accel_mode" = intel ]; then
   if [ -n "$accel_render_node" ]; then
@@ -184,6 +222,10 @@ setup_env=$(umask 077 && mktemp)
   printf 'export KEYSTONE_ACCEL=%q\n' "$accel_mode"
   if [ "$accel_mode" = intel ] && [ -n "$accel_render_node" ]; then
     printf 'export KEYSTONE_ACCEL_FFMPEG_DEVICE=%q\n' "$accel_render_node"
+  fi
+  if [ "$accel_mode" = nvidia ]; then
+    # In case the container can't read /sys/module/nvidia/version.
+    printf 'export KEYSTONE_NVIDIA_DRIVER_VERSION=%q\n' "$nvidia_driver"
   fi
   if [ -n "${web_bind_host:-}" ]; then
     printf 'export KEYSTONE_WEB_BIND_HOST=%q\n' "$web_bind_host"

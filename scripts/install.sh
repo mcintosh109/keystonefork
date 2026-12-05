@@ -21,9 +21,13 @@
 #   KEYSTONE_FACES_ENABLED    true/false — Face recognition, InsightFace non-commercial (default: N)
 #   KEYSTONE_AIPORT_ENABLED   true/false — Virtual AI Port for ONVIF / legacy cameras (default: N)
 #   KEYSTONE_WEB_BIND_HOST    Dashboard listen IP (default: 127.0.0.1; set 0.0.0.0 for LAN access)
-#   KEYSTONE_ACCEL            cpu | intel | openvino (alias for intel) | auto (detect Intel GPU)
-#                             Unset: preserve OpenVINO on upgrades, offer Intel on interactive installs,
-#                             or use CPU packages for new non-interactive installs.
+#   KEYSTONE_ACCEL            cpu | intel | openvino (alias for intel) | nvidia | cuda (alias for
+#                             nvidia) | auto (detect an NVIDIA driver, then an Intel GPU)
+#                             Unset: preserve OpenVINO or CUDA on upgrades, offer a detected GPU on
+#                             interactive installs, or use CPU packages for new non-interactive installs.
+#                             NVIDIA needs driver 580+ (CUDA 13) loaded on this machine, or on the
+#                             Proxmox host for a container, where this script adds the matching
+#                             user-space driver.
 #   KEYSTONE_REF              Git tag or branch to install (default: the newest release)
 #   KEYSTONE_SRC              Install from this local checkout instead of GitHub
 set -euo pipefail
@@ -86,19 +90,65 @@ keystone_intel_render_node() {
   return 1
 }
 
+# Prints the loaded NVIDIA kernel driver's version, such as 580.95.05. A Proxmox container
+# shares the host's kernel, so inside one this is the host's driver.
+keystone_nvidia_driver_version() {
+  local version
+  case "$(uname -sm)" in "Linux x86_64" | "Linux aarch64") ;; *) return 1 ;; esac
+  if [ -n "${KEYSTONE_NVIDIA_DRIVER_VERSION:-}" ]; then
+    version=$KEYSTONE_NVIDIA_DRIVER_VERSION
+  else
+    { read -r version <"${1:-/sys/module/nvidia}/version"; } 2>/dev/null || return 1
+  fi
+  [[ $version =~ ^[0-9]+(\.[0-9]+)+$ ]] || return 1
+  printf '%s\n' "$version"
+}
+
+# The CUDA 13 libraries in docker/cuda-requirements.txt need NVIDIA driver 580 or newer.
+keystone_nvidia_driver_supported() {
+  [ "${1%%.*}" -ge 580 ] && return 0
+  printf 'NVIDIA driver %s is older than 580, which CUDA 13 needs. Update the driver for NVIDIA GPU acceleration.\n' "$1" >&2
+  return 1
+}
+
 keystone_resolve_accel() {
-  local interactive=$1 has_openvino=$2 requested=${KEYSTONE_ACCEL:-}
+  local interactive=$1 has_openvino=$2 has_cuda=${3:-false} requested=${KEYSTONE_ACCEL:-}
   accel_mode=cpu
   accel_render_node=""
+  nvidia_driver=""
   case "$requested" in
     cpu) return 0 ;;
-    "" | auto | intel | openvino) ;;
-    *) die "Invalid KEYSTONE_ACCEL: '$requested' (expected cpu, intel, openvino, or auto)." ;;
+    cuda) requested=nvidia ;;
+    "" | auto | intel | openvino | nvidia) ;;
+    *) die "Invalid KEYSTONE_ACCEL: '$requested' (expected cpu, intel, openvino, nvidia, cuda, or auto)." ;;
   esac
-  if [ "$has_openvino" = true ]; then
-    requested=intel
-  elif [ -z "$requested" ] && [ "$interactive" = 0 ]; then
+  # Upgrades keep the GPU runtime that's installed unless a GPU is named explicitly.
+  if [ -z "$requested" ] || [ "$requested" = auto ]; then
+    if [ "$has_cuda" = true ]; then
+      requested=nvidia
+    elif [ "$has_openvino" = true ]; then
+      requested=intel
+    fi
+  fi
+  if [ -z "$requested" ] && [ "$interactive" = 0 ]; then
     return 0
+  fi
+
+  nvidia_driver=$(keystone_nvidia_driver_version) || true
+  if [ "$requested" = nvidia ]; then
+    case "$(uname -sm)" in
+      "Linux x86_64" | "Linux aarch64") accel_mode=nvidia ;;
+      *) printf 'NVIDIA GPU setup requires Linux x86_64 or aarch64. Using CPU packages.\n' >&2 ;;
+    esac
+    return 0
+  fi
+  if [ -n "$nvidia_driver" ] && [ "$requested" != intel ] && [ "$requested" != openvino ] &&
+    keystone_nvidia_driver_supported "$nvidia_driver"; then
+    if [ "$requested" = auto ] ||
+      [ "$(ask_yn "Enable NVIDIA GPU acceleration (CUDA, driver $nvidia_driver)" true)" = true ]; then
+      accel_mode=nvidia
+      return 0
+    fi
   fi
 
   accel_render_node=$(keystone_intel_render_node) || true
@@ -125,7 +175,7 @@ keystone_resolve_accel() {
 # Shared by install.sh and proxmox-lxc.sh (sourced with KEYSTONE_INSTALL_LIB_ONLY=1).
 # Populates controller, vision_provider, vision_url, vision_model, vision_api_key,
 # stt_enabled, lpr_enabled, enhance_enabled, faces_enabled, aiport_enabled, web_bind_host,
-# accel_mode, and accel_render_node.
+# accel_mode, accel_render_node, and nvidia_driver.
 keystone_collect_setup() {
   local py=${1:-python3}
   local env_controller=0 env_vision=0 interactive=1 choice
@@ -308,7 +358,7 @@ keystone_collect_setup() {
       web_bind_host="0.0.0.0"
     fi
   fi
-  keystone_resolve_accel "$interactive" "${2:-false}"
+  keystone_resolve_accel "$interactive" "${2:-false}" "${3:-false}"
 }
 
 write_config() {
@@ -397,6 +447,9 @@ if re.search(r"(?m)^web:\n", contents):
 elif bind_host != "127.0.0.1":
     separator = "" if contents.endswith("\n") else "\n"
     contents = f"{contents}{separator}\nweb:\n  bind_host: {bind_yaml}\n"
+if os.environ["_KS_ACCEL"] == "nvidia":
+    # Keystone only uses CUDA when it's selected explicitly.
+    contents = set_field(contents, "acceleration", "provider", "cuda")
 if os.environ["_KS_ACCEL"] == "intel":
     contents = set_field(contents, "acceleration", "ffmpeg_hwaccel", "auto")
     if node := os.environ["_KS_RENDER_NODE"]:
@@ -410,9 +463,10 @@ PY
 }
 
 install_keystone_packages() {
-  local pip="$VENV/bin/pip" requirements requirement wheel_dir=""
-  local openvino_args=()
+  local pip="$VENV/bin/pip" requirements requirement wheel_dir="" runtime=""
+  local gpu_args=()
   if [ "$accel_mode" = intel ]; then
+    runtime=OpenVINO
     requirements=$("$VENV/bin/python" - "$SRC_DIR/pyproject.toml" <<'PY'
 import sys
 import tomllib
@@ -421,29 +475,71 @@ with open(sys.argv[1], "rb") as file:
     print(*tomllib.load(file)["project"]["optional-dependencies"]["openvino"], sep="\n")
 PY
     )
-    while IFS= read -r requirement; do openvino_args+=("$requirement"); done <<<"$requirements"
-  elif [ "$has_openvino" = true ]; then
-    # Either onnxruntime wheel's uninstall can remove files owned by the other;
-    # also remove standalone OpenVINO packages so stale probes/telemetry don't linger.
-    "$pip" uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry
-  elif "$pip" show openvino openvino-telemetry >/dev/null 2>&1; then
-    # Remove lingering standalone OpenVINO packages without touching a working CPU onnxruntime.
-    "$pip" uninstall -y openvino openvino-telemetry
+    while IFS= read -r requirement; do gpu_args+=("$requirement"); done <<<"$requirements"
+  elif [ "$accel_mode" = nvidia ]; then
+    runtime=CUDA
+    [ -f "$SRC_DIR/docker/cuda-requirements.txt" ] ||
+      die "This Keystone version has no CUDA package list. Re-run with KEYSTONE_REF=main, or KEYSTONE_ACCEL=cpu."
+    gpu_args=(-r "$SRC_DIR/docker/cuda-requirements.txt")
+  fi
+  # Each onnxruntime wheel's uninstall can remove files owned by another, so remove
+  # the GPU runtime being switched away from before installing the CPU one.
+  if [ "$accel_mode" != intel ]; then
+    if [ "$has_openvino" = true ]; then
+      # Also remove standalone OpenVINO packages so stale probes/telemetry don't linger.
+      "$pip" uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry
+    elif "$pip" show openvino openvino-telemetry >/dev/null 2>&1; then
+      # Remove lingering standalone OpenVINO packages without touching a working CPU onnxruntime.
+      "$pip" uninstall -y openvino openvino-telemetry
+    fi
+  fi
+  if [ "${has_cuda:-false}" = true ] && [ "$accel_mode" != nvidia ]; then
+    "$pip" uninstall -y onnxruntime onnxruntime-gpu
   fi
   "$pip" install --quiet --disable-pip-version-check --upgrade "${SRC_DIR}[mqtt]"
-  if [ "$accel_mode" = intel ]; then
-    # Download OpenVINO wheels first so a missing wheel (e.g. unsupported Python version)
+  if [ -n "$runtime" ]; then
+    # Download the GPU wheels first so a missing wheel (e.g. unsupported Python version)
     # never leaves the environment without the working CPU onnxruntime wheel.
     wheel_dir=$(mktemp -d)
-    if ! "$pip" download --quiet --disable-pip-version-check --dest "$wheel_dir" "${openvino_args[@]}"; then
+    if ! "$pip" download --quiet --disable-pip-version-check --dest "$wheel_dir" "${gpu_args[@]}"; then
       rm -rf "$wheel_dir"
-      die "Could not download OpenVINO packages for $("$VENV/bin/python" --version 2>&1); keeping the installed CPU runtime. Re-run with KEYSTONE_ACCEL=cpu to install without OpenVINO."
+      die "Could not download $runtime packages for $("$VENV/bin/python" --version 2>&1); keeping the installed CPU runtime. Re-run with KEYSTONE_ACCEL=cpu to install without $runtime."
     fi
-    # Removing the CPU wheel deletes shared files even when OpenVINO is already installed.
+    # Removing the CPU wheel deletes shared files even when the GPU wheel is already installed.
     "$pip" uninstall -y onnxruntime
-    "$pip" install --quiet --disable-pip-version-check --no-index --find-links "$wheel_dir" --force-reinstall "${openvino_args[@]}"
+    "$pip" install --quiet --disable-pip-version-check --no-index --find-links "$wheel_dir" --force-reinstall "${gpu_args[@]}"
     rm -rf "$wheel_dir"
   fi
+}
+
+# A container can't load kernel modules: it uses the host's NVIDIA driver and needs only
+# the same version's user-space part (libcuda and nvidia-smi). NVIDIA's installer adds it
+# with --no-kernel-module. Running it again after a host driver update fixes the
+# "Driver/library version mismatch" that the update causes.
+install_nvidia_driver() {
+  local version arch run_file
+  nvidia-smi >/dev/null 2>&1 && return 0
+  if ! version=$(keystone_nvidia_driver_version); then
+    printf 'No NVIDIA driver is loaded. Install it on the Proxmox host (or in this VM) and run this script again. Keystone uses the CPU until then.\n' >&2
+    return 0
+  fi
+  if ! systemd-detect-virt --container --quiet; then
+    printf 'NVIDIA driver %s is loaded but nvidia-smi does not work. Install the matching NVIDIA driver utilities and run this script again.\n' "$version" >&2
+    return 0
+  fi
+  keystone_nvidia_driver_supported "$version" || return 0
+  arch=$(uname -m)
+  run_file=$(mktemp)
+  if ! curl -fsSL -o "$run_file" \
+    "https://download.nvidia.com/XFree86/Linux-$arch/$version/NVIDIA-Linux-$arch-$version.run"; then
+    rm -f "$run_file"
+    printf 'Could not download NVIDIA driver %s. Keystone uses the CPU until this script runs again.\n' "$version" >&2
+    return 0
+  fi
+  sh "$run_file" --silent --no-kernel-module --no-x-check --no-nouveau-check ||
+    printf 'The NVIDIA %s installer failed; see /var/log/nvidia-installer.log. Keystone uses the CPU until this is fixed.\n' "$version" >&2
+  rm -f "$run_file"
+  nvidia-smi -L >&2 || true
 }
 
 install_intel_drivers() {
@@ -481,7 +577,7 @@ disable_openvino_telemetry() {
 }
 
 write_unit() {
-  local group supplementary_groups=""
+  local group supplementary_groups="" cuda_libs=""
   if [ "$accel_mode" = intel ]; then
     for group in render video; do
       if getent group "$group" >/dev/null; then
@@ -489,6 +585,10 @@ write_unit() {
         supplementary_groups+="${supplementary_groups:+ }$group"
       fi
     done
+  elif [ "$accel_mode" = nvidia ]; then
+    # ONNX Runtime loads the CUDA libraries that pip put under site-packages/nvidia.
+    cuda_libs=$(find "$VENV"/lib/python3*/site-packages/nvidia -type d -name lib 2>/dev/null |
+      sort | paste -sd: -) || true
   fi
 
   # Settings this script manages for Keystone; config.yaml can't override them.
@@ -507,6 +607,7 @@ Environment=KEYSTONE_CONFIG=$CONFIG
 Environment=KEYSTONE_STATE_DIR=/var/lib/keystone
 Environment=KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD=true
 Environment="KEYSTONE_DEVICE_POSTGRES_ADMIN_URL=$ADMIN_URL"
+${cuda_libs:+Environment=LD_LIBRARY_PATH=$cuda_libs}
 ExecStart=$VENV/bin/keystone run
 Restart=on-failure
 RestartSec=5
@@ -611,15 +712,22 @@ has_openvino=false
 if "$VENV/bin/pip" show onnxruntime-openvino >/dev/null 2>&1; then
   has_openvino=true
 fi
+has_cuda=false
+if "$VENV/bin/pip" show onnxruntime-gpu >/dev/null 2>&1; then
+  has_cuda=true
+fi
 if [ ! -f "$CONFIG" ]; then
-  keystone_collect_setup "$VENV/bin/python" "$has_openvino"
+  keystone_collect_setup "$VENV/bin/python" "$has_openvino" "$has_cuda"
 else
-  keystone_resolve_accel 0 "$has_openvino"
+  keystone_resolve_accel 0 "$has_openvino" "$has_cuda"
 fi
 if [ "$accel_mode" = intel ]; then
   say "Installing Intel GPU runtime packages"
   install_intel_drivers
   disable_openvino_telemetry
+elif [ "$accel_mode" = nvidia ]; then
+  say "Setting up the NVIDIA driver"
+  install_nvidia_driver
 fi
 install_keystone_packages
 
@@ -708,7 +816,7 @@ say "$version is running on $ip"
 env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" - "$CONFIG" "$ip" <<'PY'
 import sys
 from keystone.config import load_config
-from keystone.ort_runtime import openvino_available
+from keystone import ort_runtime
 
 config_path, ip = sys.argv[1], sys.argv[2]
 c = load_config()
@@ -718,11 +826,15 @@ emb_label = "CLIP" if emb_backend == "clip" else emb_backend
 
 print(f"\nWhat's enabled (edit {config_path} anytime):")
 if getattr(c.acceleration, "enabled", True):  # Also support older KEYSTONE_REF releases.
-    openvino = "available" if openvino_available() else "unavailable"
+    openvino = "available" if ort_runtime.openvino_available() else "unavailable"
+    cuda_on = getattr(ort_runtime, "cuda_available", lambda: False)()
+    cuda = ", CUDA: available" if cuda_on else ""
     print(
         f"  Hardware acceleration       (provider: {c.acceleration.provider}, "
-        f"OpenVINO: {openvino}, AI Port decode: {c.acceleration.ffmpeg_hwaccel})"
+        f"OpenVINO: {openvino}{cuda}, AI Port decode: {c.acceleration.ffmpeg_hwaccel})"
     )
+    if cuda_on and c.acceleration.provider != "cuda":
+        print(f"     (Set acceleration.provider: cuda in {config_path} to use the NVIDIA GPU.)")
 else:
     print("  Hardware acceleration       (off; CPU inference and software decode)")
 if c.embeddings.enabled:
