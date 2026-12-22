@@ -1,0 +1,13 @@
+# CUDA 12.8 libraries for NVIDIA GPUs older than Turing (compute capability below 7.5),
+# such as Pascal (GTX 10, Quadro P) and Volta, which CUDA 13 no longer supports.
+# They need driver 525 or newer; install.sh still asks for 580 for both lists.
+# onnxruntime-gpu 1.26 is the last CUDA 12 release and includes sm_60 and sm_70 code;
+# cuDNN 9.10 is the last release with Pascal kernels in all of its libraries.
+onnxruntime-gpu[cuda,cudnn]==1.26.0
+nvidia-cuda-runtime-cu12==12.8.90
+nvidia-cuda-nvrtc-cu12==12.8.93
+nvidia-cublas-cu12==12.8.4.1
+nvidia-cufft-cu12==11.3.3.83
+nvidia-curand-cu12==10.3.9.90
+nvidia-nvjitlink-cu12==12.8.93
+nvidia-cudnn-cu12==9.10.2.21

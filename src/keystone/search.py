@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from .config import Config
+from .config import Config, non_ubiquiti_mac_hint
 from .control import DeviceStateStore
 from .embedder import Embedder
 from .ram_tags import RamTagVocabulary
@@ -27,6 +27,8 @@ __all__ = ["SearchService", "parse_time_window"]
 
 LOG = logging.getLogger(__name__)
 MAX_SEARCH_IMAGE_BYTES = 6 * 1024 * 1024
+# A connection that lasts this long was healthy, so the next drop retries quickly again.
+_STABLE_CONNECTION_S = 60.0
 
 
 class SearchService:
@@ -137,6 +139,7 @@ class SearchService:
             if not self.store.adopted:
                 await asyncio.sleep(2.0)
                 continue
+            started = time.monotonic()
             try:
                 if self.search_fingerprint is None:
                     self.search_fingerprint, _ = await asyncio.to_thread(
@@ -150,15 +153,16 @@ class SearchService:
                     )
                 self._ensure_search_session()
                 await self._connect_once()
-                backoff = 2.0
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.connected = False
                 self.last_error = f"{type(exc).__name__}: {exc}"
+                if time.monotonic() - started >= _STABLE_CONNECTION_S:
+                    backoff = 2.0
                 LOG.warning("Search WSS disconnected (%s); retrying in %.0fs", self.last_error, backoff)
-                backoff = min(30.0, backoff * 2)
                 await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 2)
 
     async def _connect_once(self) -> None:
         assert self._session is not None
@@ -179,7 +183,16 @@ class SearchService:
                         await ws.send_bytes(reply)
                 elif frame.type == aiohttp.WSMsgType.ERROR:
                     raise ConnectionError("Search WebSocket transport error")
-        self.connected = False
+            # Protect can accept the socket and close it cleanly at once. Raise so the retry backs off.
+            hint = ""
+            if ws.close_code == 4403:
+                hint = non_ubiquiti_mac_hint(
+                    self.store.mac,
+                    configured_mac=self.config.device.mac,
+                    config_key="device.mac",
+                    target="aikey",
+                )
+            raise ConnectionError(f"Search WSS closed (close_code={ws.close_code}){hint}")
 
     async def handle_frame(self, wire: bytes) -> bytes | None:
         msg = decode_message(wire)

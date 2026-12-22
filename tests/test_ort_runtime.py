@@ -71,7 +71,9 @@ class _FakeOrtEnv:
         fail_provider: str | None = None,
         silent_cpu_fallback: bool = False,
         session_factory: Any = None,
+        session_errors: list[str] | None = None,
     ) -> None:
+        self.session_errors = list(session_errors or [])
         self.available_providers = list(
             available_providers if available_providers is not None else [OPENVINO_EP, CPU_EP]
         )
@@ -98,6 +100,7 @@ class _FakeOrtEnv:
                 sess_options: Any = None,
                 providers: list[str] | None = None,
                 provider_options: list[dict[str, Any]] | None = None,
+                disabled_optimizers: list[str] | None = None,
             ) -> None:
                 env.calls.append(
                     {
@@ -105,8 +108,11 @@ class _FakeOrtEnv:
                         "opts": sess_options,
                         "providers": list(providers or []),
                         "provider_options": provider_options,
+                        "disabled_optimizers": disabled_optimizers,
                     }
                 )
+                if env.session_errors:
+                    raise RuntimeError(env.session_errors.pop(0))
                 if providers and env.fail_provider in providers:
                     raise RuntimeError(f"{env.fail_provider} compile failed")
                 self.path = path
@@ -526,6 +532,30 @@ def test_create_onnx_session_cpu_override_and_allow_openvino_false(
     )
     assert label_disallowed == CPU_EP
     assert env.calls[-1]["providers"] == [CPU_EP]
+
+
+QDQ_FUSION_ERROR = (
+    "[ONNXRuntimeError] : 1 : FAIL : qdq_actions.cc:136 TransposeDQWeightsForMatMulNBits "
+    "Missing required scale: model.decoder.embed_tokens.weight_merged_0_scale"
+)
+
+
+def test_create_onnx_session_cpu_skips_qdq_fusion_older_ort_rejects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    env = _install_fake_ort(monkeypatch, available_providers=[CPU_EP], session_errors=[QDQ_FUSION_ERROR])
+    with caplog.at_level(logging.WARNING):
+        _, label = create_onnx_session(tmp_path / "decoder.onnx", label="stt:whisper-base:decoder")
+    assert label == CPU_EP
+    assert [call["disabled_optimizers"] for call in env.calls] == [None, ["QDQSelectorActionTransformer"]]
+    assert "rejected a QDQ fusion for stt:whisper-base:decoder" in caplog.text
+
+
+def test_create_onnx_session_cpu_reraises_other_load_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env = _install_fake_ort(monkeypatch, available_providers=[CPU_EP], session_errors=["model file is corrupt"])
+    with pytest.raises(RuntimeError, match="model file is corrupt"):
+        create_onnx_session(tmp_path / "broken.onnx")
+    assert len(env.calls) == 1
 
 
 def test_create_onnx_session_openvino_failure_falls_back_to_cpu(

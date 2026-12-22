@@ -31,7 +31,13 @@ from .auth import (
     resolve_controller_ips,
     verify_credential_sync,
 )
-from .config import Config, generate_unicast_mac, normalize_mac
+from .config import (
+    Config,
+    generate_unicast_mac,
+    is_ubiquiti_mac,
+    non_ubiquiti_mac_hint,
+    normalize_mac,
+)
 from .homebrew import resolve_tool
 from .macos_metrics import memory_percent
 from .tls import PinnedTCPConnector
@@ -122,9 +128,34 @@ class DeviceStateStore:
         if self.path.is_file():
             self.state = json.loads(self.path.read_text(encoding="utf-8"))
         if configured_mac:
-            self.state["mac"] = normalize_mac(configured_mac)
-        elif not self.state.get("mac"):
-            self.state["mac"] = generate_unicast_mac()
+            normalized = normalize_mac(configured_mac)
+            previous = str(self.state.get("mac") or "").upper()
+            self.state["mac"] = normalized
+            if previous and previous != normalized and (
+                self.state.get("adopted")
+                or self.state.get("management")
+                or self.state.get("credential")
+            ):
+                LOG.info(
+                    "Configured MAC changed (%s -> %s); clearing stale adoption state for re-adoption",
+                    previous,
+                    normalized,
+                )
+                self.clear_adoption()
+                return
+        else:
+            existing = str(self.state.get("mac") or "").upper()
+            has_token = bool((self.state.get("management") or {}).get("token"))
+            if not existing:
+                self.state["mac"] = generate_unicast_mac()
+            elif not self.adopted and not has_token and not is_ubiquiti_mac(existing):
+                replacement = generate_unicast_mac()
+                LOG.info(
+                    "Replacing unadopted non-Ubiquiti MAC %s with %s for Protect 7.4.118+ compatibility",
+                    existing,
+                    replacement,
+                )
+                self.state["mac"] = replacement
         self.save()
 
     @property
@@ -214,6 +245,7 @@ class ControlService:
         self.connected = False
         self.last_error: str | None = None
         self.connections = 0
+        self._connected_at = 0.0
         self.command_counts: dict[str, int] = {}
         self._last_protect_stt_enabled: bool | None = None
         self._post_vlm_by_camera: dict[str, bool] = {}
@@ -713,6 +745,7 @@ class ControlService:
                     self.connected = True
                     self.last_error = None
                     self.connections += 1
+                    self._connected_at = time.monotonic()
             if superseded:
                 await ws.close()
                 return
@@ -757,7 +790,19 @@ class ControlService:
                     elif frame.type == aiohttp.WSMsgType.ERROR:
                         raise ConnectionError(f"Control WSS error (close_code={ws.close_code})")
                 if ws.close_code not in (None, 1000, 1001):
-                    raise ConnectionError(f"Control WSS closed (close_code={ws.close_code})")
+                    hint = ""
+                    if (
+                        ws.close_code == 1006
+                        and self.store.adopted
+                        and (time.monotonic() - self._connected_at) < 10.0
+                    ):
+                        hint = non_ubiquiti_mac_hint(
+                            self.store.mac,
+                            configured_mac=self.config.device.mac,
+                            config_key="device.mac",
+                            target="aikey",
+                        )
+                    raise ConnectionError(f"Control WSS closed (close_code={ws.close_code}){hint}")
             finally:
                 try:
                     for task in handlers:
