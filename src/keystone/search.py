@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from .config import Config
+from .config import Config, non_ubiquiti_mac_hint
 from .control import DeviceStateStore
 from .embedder import Embedder
 from .ram_tags import RamTagVocabulary
@@ -184,7 +184,15 @@ class SearchService:
                 elif frame.type == aiohttp.WSMsgType.ERROR:
                     raise ConnectionError("Search WebSocket transport error")
             # Protect can accept the socket and close it cleanly at once. Raise so the retry backs off.
-            raise ConnectionError(f"Search WSS closed (close_code={ws.close_code})")
+            hint = ""
+            if ws.close_code == 4403:
+                hint = non_ubiquiti_mac_hint(
+                    self.store.mac,
+                    configured_mac=self.config.device.mac,
+                    config_key="device.mac",
+                    target="aikey",
+                )
+            raise ConnectionError(f"Search WSS closed (close_code={ws.close_code}){hint}")
 
     async def handle_frame(self, wire: bytes) -> bytes | None:
         msg = decode_message(wire)

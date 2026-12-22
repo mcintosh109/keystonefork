@@ -221,14 +221,21 @@ async def test_nl_parse_wire_and_embedding_input():
 
 
 @pytest.mark.parametrize(
-    ("connection_s", "delays"),
-    [(0, [2, 4, 8, 16, 30, 30]), (60, [2, 2, 2, 2, 2, 2])],
+    ("connection_s", "delays", "close_code", "mac_hint"),
+    [
+        (0, [2, 4, 8, 16, 30, 30], 1000, False),
+        (60, [2, 2, 2, 2, 2, 2], 1000, False),
+        (0, [2, 4], 4403, True),  # Protect 7.4.118+ refusing the MAC prefix
+    ],
 )
-async def test_search_backs_off_when_protect_closes_cleanly(monkeypatch, connection_s, delays):
+async def test_search_backs_off_when_protect_closes_cleanly(
+    monkeypatch, connection_s, delays, close_code, mac_hint
+):
     clock = 0.0
+    protect_close_code = close_code
 
     class CleanlyClosedWs:
-        close_code = 1000
+        close_code = protect_close_code
 
         async def __aenter__(self):
             nonlocal clock
@@ -252,6 +259,7 @@ async def test_search_backs_off_when_protect_closes_cleanly(monkeypatch, connect
     svc = SearchService(
         SimpleNamespace(
             controller=SimpleNamespace(host="192.0.2.1", search_port=7443),
+            device=SimpleNamespace(mac=""),
         ),
         SimpleNamespace(adopted=True, mac="02:00:00:00:00:01"),
         SimpleNamespace(),
@@ -267,7 +275,8 @@ async def test_search_backs_off_when_protect_closes_cleanly(monkeypatch, connect
         await svc._run_loop()
     assert slept == delays
     assert not svc.connected
-    assert "close_code=1000" in svc.last_error
+    assert f"close_code={close_code}" in svc.last_error
+    assert ("Protect 7.4.118+" in svc.last_error) is mac_hint
 
 
 @pytest.mark.parametrize(
